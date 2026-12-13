@@ -204,3 +204,73 @@ function segsMatch(callNorm, epNorm) {
   if (c.length !== e.length) return false;
   return c.every((s, i) => s === e[i] || s === "{}" || e[i] === "{}");
 }
+
+// ---------- gRPC seam: service implementations are endpoints, stub calls are callers ----------
+// Rows land in http_endpoints/http_calls with method GRPC and path /<Service>/<Rpc>, so
+// http_map, the no-caller gap and the graph view cover gRPC with no new table or tool.
+// shortcut: the proto package is dropped from the path, so two packages defining the same
+// service name correlate together; key on the package when a workspace needs it.
+const GRPC_JAVA_IMPL_RE = /class\s+\w+[^{]*?\bextends\s+(?:[\w.]*\.)?(\w+)Grpc\.\1ImplBase/g;
+// unary/server-streaming take (req, StreamObserver); client/bidi streaming return a StreamObserver
+const GRPC_JAVA_METHOD_RE = /public\s+(?:void\s+(\w+)\s*\([^)]*StreamObserver|StreamObserver\s*<[^>]*>\s+(\w+)\s*\(\s*(?:final\s+)?StreamObserver)/g;
+const GRPC_JAVA_STUB_VAR_RE = /(\w+)\s*=\s*(?:[\w.]*\.)?(\w+)Grpc\.new(?:Blocking|Future)?Stub\s*\(/g;
+const GRPC_JAVA_STUB_FIELD_RE = /(?:[\w.]*\.)?(\w+)Grpc\.\1(?:Blocking|Future)?Stub\s+(\w+)\s*[;=]/g;
+const GRPC_PY_SERVICER_RE = /class\s+\w+\s*\(\s*(?:\w+\.)?(\w+)Servicer\s*\)\s*:/g;
+const GRPC_PY_METHOD_RE = /def\s+(\w+)\s*\(\s*self\s*,\s*\w+\s*,\s*context\s*\)/g;
+const GRPC_PY_STUB_VAR_RE = /(\w+)\s*=\s*(?:\w+\.)?(\w+)Stub\s*\(/g;
+const NOT_RPC = new Set(["toString", "hashCode", "equals", "getChannel", "getCallOptions", "build"]);
+const rpcName = (m) => m.charAt(0).toUpperCase() + m.slice(1);
+
+/** .proto: service -> its rpc names, so stub calls can be told from other method calls. */
+export function extractProtoServices(text) {
+  const out = [];
+  for (const m of text.matchAll(/\bservice\s+(\w+)\s*\{/g)) {
+    let depth = 1, i = m.index + m[0].length;
+    for (; i < text.length && depth; i++) depth += text[i] === "{" ? 1 : text[i] === "}" ? -1 : 0;
+    const body = text.slice(m.index + m[0].length, i);
+    out.push({ service: m[1], rpcs: [...body.matchAll(/\brpc\s+(\w+)\s*\(/g)].map((r) => r[1]) });
+  }
+  return out;
+}
+
+/** Java or Python file -> gRPC endpoints and calls. protoRpcs: Map(service -> Set(lowercased rpc)). */
+export function extractGrpc(text, lang, protoRpcs = new Map()) {
+  const endpoints = [], calls = [];
+  const ep = (svc, m, idx, detail) => {
+    const path = `/${svc}/${rpcName(m)}`;
+    endpoints.push({ method: "GRPC", path, norm: path, line: lineAt(text, idx), detail });
+  };
+  const isRpc = (svc, m) => protoRpcs.get(svc)?.has(m.toLowerCase()) ?? (!/^with[A-Z]/.test(m) && !NOT_RPC.has(m));
+  const stubs = new Map(); // variable -> service
+  if (lang === "java") {
+    const impl = [...text.matchAll(GRPC_JAVA_IMPL_RE)][0];
+    if (impl) {
+      for (const m of text.matchAll(GRPC_JAVA_METHOD_RE)) {
+        if (m.index > impl.index) ep(impl[1], m[1] ?? m[2], m.index, "gRPC Java ImplBase");
+      }
+    }
+    for (const m of text.matchAll(GRPC_JAVA_STUB_VAR_RE)) stubs.set(m[1], { svc: m[2], idx: m.index });
+    for (const m of text.matchAll(GRPC_JAVA_STUB_FIELD_RE)) if (!stubs.has(m[2])) stubs.set(m[2], { svc: m[1], idx: m.index });
+  } else {
+    if (!/grpc/.test(text)) return { endpoints, calls }; // evidence gate: Servicer/Stub alone is not gRPC
+    for (const s of text.matchAll(GRPC_PY_SERVICER_RE)) {
+      for (const m of text.slice(s.index).matchAll(GRPC_PY_METHOD_RE)) ep(s[1], m[1], s.index + m.index, "gRPC Python servicer");
+    }
+    for (const m of text.matchAll(GRPC_PY_STUB_VAR_RE)) stubs.set(m[1], { svc: m[2], idx: m.index });
+  }
+  const client = lang === "java" ? "gRPC stub (Java)" : "gRPC stub (Python)";
+  for (const [v, { svc, idx }] of stubs) {
+    // stub.rpc(...), through any with*(...) option chain; Python also stub.Rpc.future(...)
+    const re = new RegExp(`\\b${v}\\s*((?:\\.\\s*with\\w+\\s*\\([^()]*(?:\\([^()]*\\)[^()]*)*\\)\\s*)*)\\.\\s*(\\w+)\\s*(?:\\.\\s*(?:future|with_call)\\s*)?\\(`, "g");
+    let found = false;
+    for (const m of text.matchAll(re)) {
+      if (!isRpc(svc, m[2])) continue;
+      const path = `/${svc}/${rpcName(m[2])}`;
+      calls.push({ method: "GRPC", path, norm: path, line: lineAt(text, m.index), client });
+      found = true;
+    }
+    // a stub whose calls the parser can't see still names the service it depends on
+    if (!found) calls.push({ method: "GRPC", path: `/${svc}/…`, norm: `/${svc}/{**}`, line: lineAt(text, idx), client });
+  }
+  return { endpoints, calls };
+}

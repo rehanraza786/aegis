@@ -1261,7 +1261,7 @@ function httpCorrelation(d, prodOnly, hasTest) {
 }
 
 tool(server, "http_map",
-  "HTTP seam: REST endpoints correlated with their callers on method + normalized path. No args = full map plus orphans (endpoints NOBODY CALLS, calls hitting no known endpoint). Pass path to filter.",
+  "HTTP and gRPC seam: REST endpoints and gRPC methods (GRPC /Service/Rpc) matched to their callers. No args = full map plus orphans (endpoints NOBODY CALLS, calls hitting no known endpoint). Pass path to filter.",
   { path: z.string().max(300).optional() },
   ({ path: pf }) => withDb((d) => {
     if (!d.prepare("SELECT name FROM sqlite_master WHERE name='http_endpoints'").get()) {

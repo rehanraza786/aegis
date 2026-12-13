@@ -200,6 +200,35 @@ CREATE TABLE payments (id BIGINT PRIMARY KEY, order_id BIGINT);
 """)
     w(b / "src/main/resources/application.yaml",
       "app:\n  kafka:\n    payments-topic: payments.completed\n    refunds-topic: refunds.requested\n")
+    # ---- gRPC seam: proto + Java service, a Java stub through a with*() chain,
+    # and a Python stub in another repo; one rpc nobody calls
+    w(o / "src/main/proto/order_query.proto", """syntax = "proto3";
+package acme.orders;
+service OrderQuery {
+  rpc GetOrder (OrderId) returns (Order);
+  rpc ListOrders (Empty) returns (stream Order) { option deprecated = true; }
+  rpc Unused (Empty) returns (Empty);
+}
+""")
+    w(o / "src/main/java/com/acme/OrderQueryService.java", """package com.acme;
+@GrpcService
+public class OrderQueryService extends OrderQueryGrpc.OrderQueryImplBase {
+  @Override
+  public void getOrder(OrderId req, StreamObserver<Order> out) { out.onNext(repo.find(req)); out.onCompleted(); }
+  @Override
+  public void listOrders(Empty req, StreamObserver<Order> out) { repo.all().forEach(out::onNext); out.onCompleted(); }
+  @Override
+  public void unused(Empty req, StreamObserver<Empty> out) { out.onCompleted(); }
+}
+""")
+    w(b / "src/main/java/com/acme/OrderLookup.java", """package com.acme;
+public class OrderLookup {
+  private final OrderQueryGrpc.OrderQueryBlockingStub orders = OrderQueryGrpc.newBlockingStub(channel);
+  public Order find(long id) {
+    return orders.withDeadlineAfter(2, TimeUnit.SECONDS).getOrder(OrderId.newBuilder().setId(id).build());
+  }
+}
+""")
     w(b.parent / "order-service" / "src/main/java/com/acme/ProfiledAuditPublisher.java", """package com.acme;
 public class ProfiledAuditPublisher {
   private final KafkaTemplate<String, Object> kafkaTemplate;
@@ -249,6 +278,13 @@ export async function wire(ch) {
   ch.sendToQueue("emails.outbound", Buffer.from("hi"));
 }
 """)
+    w(f / "api-py/order_client.py", '''import grpc
+import order_query_pb2_grpc
+
+stub = order_query_pb2_grpc.OrderQueryStub(grpc.insecure_channel("orders:9090"))
+for o in stub.ListOrders(Empty()):
+    print(o)
+''')
     w(f / "api-py/main.py", '''import requests
 from fastapi import FastAPI
 app = FastAPI()
@@ -702,6 +738,8 @@ const out = { mf: mf.length, dm: dm.length, hm: hm.length,
 const PROFILE_TOPICS = ["payments.completed.prod", "audit.dev", "audit.prod"];
 const mfDecl = JSON.parse(mf).warnings.declared_in_config_but_unused || [];
 const ggDecl = (JSON.parse(await call("graph_gaps", { limit: 60 })).topics_declared_in_config_but_unused || []).map((g) => g.topic);
+const hg = JSON.parse(await call("http_map", { path: "/OrderQuery/GetOrder" }));
+out.grpcMap = hg.some((x) => x.endpoint === "GRPC /OrderQuery/GetOrder" && (x.callers || []).some((c) => c.includes("OrderLookup.java")));
 out.profileDecl = mfDecl.includes("refunds.requested") && !mfDecl.some((t) => PROFILE_TOPICS.includes(t))
   && ggDecl.includes("refunds.requested") && !ggDecl.some((t) => PROFILE_TOPICS.includes(t));
 console.log("SCALE:" + JSON.stringify(out));
@@ -728,6 +766,8 @@ await c.close();
         check("test-only external call listed and labeled, never a warning", sc_res.get("testUnmatched") is True)
         check("spring profiles: a profile's topic reached through a used key is not reported dead",
               sc_res.get("profileDecl") is True, str(sc_res.get("profileDecl")))
+        check("http_map pairs a gRPC service method with its stub caller across repos",
+              sc_res.get("grpcMap") is True, str(sc_res.get("grpcMap")))
     else:
         code, osc2 = run([py, "-c",
             "import sys, os, json; os.chdir(r'" + str(ws) + "'); sys.path.insert(0, r'" + str(ar) + "'); "
@@ -748,6 +788,8 @@ await c.close();
             "'dmProd': 'more only in tests' in json.loads(dm)['summary'], "
             "'testUnmatched': any('orders.spec.ts' in s and '[TEST]' in s for x in tun for s in x.get('test_unmatched_calls', [])) "
             "and not any('/internal/testing' in s for x in tun for s in x.get('unmatched_calls', [])), "
+            "'grpcMap': any(x.get('endpoint') == 'GRPC /OrderQuery/GetOrder' and any('OrderLookup.java' in c for c in x.get('callers', [])) "
+            "for x in json.loads(server.http_map(path='/OrderQuery/GetOrder'))), "
             "'profileDecl': (lambda md, gd, pt: 'refunds.requested' in md and not any(t in pt for t in md) "
             "and 'refunds.requested' in gd and not any(t in pt for t in gd))("
             "json.loads(mf)['warnings'].get('declared_in_config_but_unused', []), "
@@ -772,6 +814,8 @@ await c.close();
         check("test-only external call listed and labeled, never a warning", sc_res.get("testUnmatched") is True)
         check("spring profiles: a profile's topic reached through a used key is not reported dead",
               sc_res.get("profileDecl") is True, str(sc_res.get("profileDecl")))
+        check("http_map pairs a gRPC service method with its stub caller across repos",
+              sc_res.get("grpcMap") is True, str(sc_res.get("grpcMap")))
 
     # ---- performance: extraction is scoped to changed FILES, and loses no rows ----
     before = sqlite3.connect(ws / ".ariadne" / "index.db")
@@ -1419,6 +1463,16 @@ await c.close();
     check("jmsTemplate no longer masquerades as kafka",
           q3("SELECT 1 FROM msg_edges WHERE topic='audit.q' AND system='jms' AND direction='produce'") != []
           and q3("SELECT 1 FROM msg_edges WHERE topic='audit.q' AND system='kafka'") == [])
+    check("grpc service methods are endpoints (Java ImplBase)",
+          q3("SELECT 1 FROM http_endpoints WHERE method='GRPC' AND norm='/OrderQuery/GetOrder' AND detail LIKE 'gRPC Java%'") != [])
+    check("grpc java stub call correlates through a withDeadlineAfter chain",
+          q3("SELECT 1 FROM http_calls WHERE method='GRPC' AND norm='/OrderQuery/GetOrder' AND client='gRPC stub (Java)'") != []
+          and q3("SELECT 1 FROM http_calls WHERE method='GRPC' AND norm LIKE '%WithDeadline%'") == [])
+    check("grpc crosses languages (python stub -> java service)",
+          q3("SELECT 1 FROM http_calls WHERE method='GRPC' AND norm='/OrderQuery/ListOrders' AND client='gRPC stub (Python)'") != [])
+    check("grpc rpc nobody calls stays an endpoint with no caller",
+          q3("SELECT 1 FROM http_endpoints WHERE method='GRPC' AND norm='/OrderQuery/Unused'") != []
+          and q3("SELECT 1 FROM http_calls WHERE norm='/OrderQuery/Unused'") == [])
     check("config-declared topics recorded with their keys",
           q3("SELECT 1 FROM msg_topics WHERE topic='orders.created' AND config_key LIKE '%orders-topic'") != [])
     check("declared-but-unused topic detectable (refunds.requested)",

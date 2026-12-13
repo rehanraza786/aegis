@@ -1444,7 +1444,7 @@ def _http_correlation(con, prod_only, has_test):
 
 @mcp.tool(annotations=RO)
 def http_map(path: str = "") -> str:
-    """HTTP seam: REST endpoints correlated with their callers on method + normalized path. No args = full map plus orphans (endpoints NOBODY CALLS, calls hitting no known endpoint). Pass path to filter."""
+    """HTTP and gRPC seam: REST endpoints and gRPC methods (GRPC /Service/Rpc) matched to their callers. No args = full map plus orphans (endpoints NOBODY CALLS, calls hitting no known endpoint). Pass path to filter."""
     from http_extract import paths_match
     con = db()
     if not con.execute("SELECT name FROM sqlite_master WHERE name='http_endpoints'").fetchone():
