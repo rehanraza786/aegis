@@ -166,7 +166,8 @@ const gaps = {
     .slice(0, MAX_ITEMS)
     .map((r) => ({ expression: r.topic, direction: r.direction, path: r.path, line: r.line })),
   topics_declared_in_config_but_unused: declRows
-    .filter((r) => !byTopic.has(r.topic))
+    // a profile's topic is not dead when code reaches its key through a ${placeholder}
+    .filter((r) => !byTopic.has(r.topic) && !mrows.some((m) => m.via === r.config_key))
     .slice(0, MAX_ITEMS)
     .map((r) => ({ topic: r.topic, config_key: r.config_key, path: r.path, line: r.line })),
 };

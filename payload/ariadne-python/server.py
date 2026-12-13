@@ -1099,7 +1099,9 @@ def _gaps_data(con, n):
     gaps = {}
     gaps["unresolved_topic_expressions"] = [
         {"expression": r["topic"], "path": r["path"], "line": r["line"],
-         "why": "topic name is assembled at runtime, static analysis cannot evaluate it"}
+         "why": ("config placeholder with no single value: the key is missing, or its topic differs by Spring profile"
+                 if r["topic"].startswith("${")
+                 else "topic name is assembled at runtime, static analysis cannot evaluate it")}
         for r in q("SELECT m.topic, f.path, m.line FROM msg_edges m JOIN files f ON f.id=m.file_id "
                    f"WHERE m.resolved=0{prod} LIMIT ?", n)]
     if has_test:
@@ -1145,7 +1147,8 @@ def _gaps_data(con, n):
              "why": f"declared at {r['path']}:{r['line']} but no producer or consumer references it"}
             for r in q("SELECT t.topic, t.config_key, f.path, t.line FROM msg_topics t "
                        "JOIN files f ON f.id=t.file_id "
-                       "WHERE t.topic NOT IN (SELECT topic FROM msg_edges) LIMIT ?", n)]
+                       "WHERE t.topic NOT IN (SELECT topic FROM msg_edges) "
+                       "AND t.config_key NOT IN (SELECT via FROM msg_edges WHERE via IS NOT NULL) LIMIT ?", n)]
     total = sum(len(v) for v in gaps.values())
     return {
         "summary": (f"{total} things static analysis could not resolve. Investigate the code at each "
@@ -1250,7 +1253,8 @@ def message_flow(topic: str = "") -> str:
                 # config is the seam's source of truth: a topic declared there that
                 # no code touches is drift, like a table defined but never accessed
                 **({"declared_in_config_but_unused": cap([r[0] for r in con.execute(
-                    "SELECT DISTINCT topic FROM msg_topics WHERE topic NOT IN (SELECT topic FROM msg_edges)")])}
+                    "SELECT DISTINCT topic FROM msg_topics WHERE topic NOT IN (SELECT topic FROM msg_edges) "
+                    "AND config_key NOT IN (SELECT via FROM msg_edges WHERE via IS NOT NULL)")])}
                    if has_decl else {}),
             },
             "busiest_topics": [dict(r) for r in sorted(per, key=lambda r: -(r["p"] + r["c"]))[:10]],

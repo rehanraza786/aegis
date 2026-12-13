@@ -167,8 +167,16 @@ public class PaymentEntity {
   </changeSet>
 </databaseChangeLog>
 """)
+    # a dev profile DOCUMENT in the same file renames the topic, and a prod profile
+    # FILE does too: base config must still win (flattening every profile into one
+    # map let the last profile replace the real name). audit-topic exists only in
+    # profiles and differs between them, so it must stay an unresolved gap.
     w(o / "src/main/resources/application.yaml",
-      "app:\n  kafka:\n    payments-topic: payments.completed\n    orders-topic: orders.created\n")
+      "app:\n  kafka:\n    payments-topic: payments.completed\n    orders-topic: orders.created\n"
+      "---\nspring:\n  config:\n    activate:\n      on-profile: dev\n"
+      "app:\n  kafka:\n    payments-topic: payments.completed.dev\n    audit-topic: audit.dev\n")
+    w(o / "src/main/resources/application-prod.yaml",
+      "app:\n  kafka:\n    payments-topic: payments.completed.prod\n    audit-topic: audit.prod\n")
 
     # ---- billing-service: listener + placeholder producer + dao + SQL changelog ----
     b = ws / "billing-service"
@@ -192,6 +200,12 @@ CREATE TABLE payments (id BIGINT PRIMARY KEY, order_id BIGINT);
 """)
     w(b / "src/main/resources/application.yaml",
       "app:\n  kafka:\n    payments-topic: payments.completed\n    refunds-topic: refunds.requested\n")
+    w(b.parent / "order-service" / "src/main/java/com/acme/ProfiledAuditPublisher.java", """package com.acme;
+public class ProfiledAuditPublisher {
+  private final KafkaTemplate<String, Object> kafkaTemplate;
+  public void publish(Object e) { kafkaTemplate.send("${app.kafka.audit-topic}", e); }
+}
+""")
     w(b / "src/main/java/com/acme/AuditForwarder.java", """package com.acme;
 public class AuditForwarder {
   private final JmsTemplate jmsTemplate;
@@ -536,6 +550,12 @@ def main():
           len(q("SELECT DISTINCT direction FROM msg_edges WHERE topic='orders.created'")) == 2)
     check("kafka yaml placeholder (payments.completed)",
           q("SELECT 1 FROM msg_edges WHERE topic='payments.completed' AND via LIKE '%payments-topic%'") != [])
+    check("spring profiles: base topic wins over a profile document and a profile file",
+          q("SELECT 1 FROM msg_edges WHERE topic IN ('payments.completed.dev','payments.completed.prod')") == [])
+    check("spring profiles: a topic that differs by profile is UNRESOLVED, not guessed",
+          q("SELECT 1 FROM msg_edges m JOIN files f ON f.id=m.file_id "
+            "WHERE f.path LIKE '%ProfiledAuditPublisher.java' AND m.resolved=0 AND m.via='app.kafka.audit-topic'") != []
+          and q("SELECT 1 FROM msg_edges WHERE topic IN ('audit.dev','audit.prod')") == [])
     check("liquibase changeset tagged",
           q("SELECT 1 FROM db_defs WHERE tbl='orders' AND changeset='alice:001'") != [])
     check("db drift (legacy_invoices)",
@@ -679,6 +699,11 @@ const out = { mf: mf.length, dm: dm.length, hm: hm.length,
   dmProd: JSON.parse(dm).summary.includes("more only in tests"),
   testUnmatched: tun.some((x) => (x.test_unmatched_calls || []).some((s) => s.includes("orders.spec.ts") && s.includes("[TEST]")))
     && !tun.some((x) => (x.unmatched_calls || []).some((s) => s.includes("/internal/testing"))) };
+const PROFILE_TOPICS = ["payments.completed.prod", "audit.dev", "audit.prod"];
+const mfDecl = JSON.parse(mf).warnings.declared_in_config_but_unused || [];
+const ggDecl = (JSON.parse(await call("graph_gaps", { limit: 60 })).topics_declared_in_config_but_unused || []).map((g) => g.topic);
+out.profileDecl = mfDecl.includes("refunds.requested") && !mfDecl.some((t) => PROFILE_TOPICS.includes(t))
+  && ggDecl.includes("refunds.requested") && !ggDecl.some((t) => PROFILE_TOPICS.includes(t));
 console.log("SCALE:" + JSON.stringify(out));
 await c.close();
 """)
@@ -701,6 +726,8 @@ await c.close();
         check("test consumer routed to test_usage, labeled [TEST]", sc_res.get("orphanTest") is True)
         check("db_map headline counts production tables only", sc_res.get("dmProd") is True)
         check("test-only external call listed and labeled, never a warning", sc_res.get("testUnmatched") is True)
+        check("spring profiles: a profile's topic reached through a used key is not reported dead",
+              sc_res.get("profileDecl") is True, str(sc_res.get("profileDecl")))
     else:
         code, osc2 = run([py, "-c",
             "import sys, os, json; os.chdir(r'" + str(ws) + "'); sys.path.insert(0, r'" + str(ar) + "'); "
@@ -720,7 +747,12 @@ await c.close();
             "'orphanTest': 'OrphanConsumerIT' in tu and '[TEST]' in tu, "
             "'dmProd': 'more only in tests' in json.loads(dm)['summary'], "
             "'testUnmatched': any('orders.spec.ts' in s and '[TEST]' in s for x in tun for s in x.get('test_unmatched_calls', [])) "
-            "and not any('/internal/testing' in s for x in tun for s in x.get('unmatched_calls', []))}))"], ws)
+            "and not any('/internal/testing' in s for x in tun for s in x.get('unmatched_calls', [])), "
+            "'profileDecl': (lambda md, gd, pt: 'refunds.requested' in md and not any(t in pt for t in md) "
+            "and 'refunds.requested' in gd and not any(t in pt for t in gd))("
+            "json.loads(mf)['warnings'].get('declared_in_config_but_unused', []), "
+            "[g['topic'] for g in json.loads(server.graph_gaps(limit=60)).get('topics_declared_in_config_but_unused', [])], "
+            "('payments.completed.prod', 'audit.dev', 'audit.prod'))}))"], ws)
         m = re.search(r"SCALE:(\{.*\})", osc2)
         import json as _j
         sc_res = _j.loads(m.group(1)) if m else {}
@@ -738,6 +770,8 @@ await c.close();
         check("test consumer routed to test_usage, labeled [TEST]", sc_res.get("orphanTest") is True)
         check("db_map headline counts production tables only", sc_res.get("dmProd") is True)
         check("test-only external call listed and labeled, never a warning", sc_res.get("testUnmatched") is True)
+        check("spring profiles: a profile's topic reached through a used key is not reported dead",
+              sc_res.get("profileDecl") is True, str(sc_res.get("profileDecl")))
 
     # ---- performance: extraction is scoped to changed FILES, and loses no rows ----
     before = sqlite3.connect(ws / ".ariadne" / "index.db")
@@ -1184,6 +1218,9 @@ await c.close();
     check("graph export: config declarations link topics and flag unused ones",
           any(t.get("config_keys") for t in gx.get("topics", []))
           and any(g.get("topic") == "refunds.requested"
+                  for g in gx.get("gaps", {}).get("topics_declared_in_config_but_unused", [])))
+    check("graph export: a profile's topic is not dead when its config key is in use",
+          not any(g.get("topic") in ("payments.completed.prod", "audit.dev", "audit.prod")
                   for g in gx.get("gaps", {}).get("topics_declared_in_config_but_unused", [])))
     gf = gx.get("generated_from", {})
     check("graph export: freshness verified per root (fresh=True right after indexing)",

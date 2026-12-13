@@ -953,7 +953,9 @@ function gapsData(d, n) {
     gaps.unresolved_topic_expressions = q(
       `SELECT m.topic AS expression, f.path, m.line FROM msg_edges m JOIN files f ON f.id=m.file_id
        WHERE m.resolved=0${prod} LIMIT ?`, n)
-      .map((r) => ({ ...r, why: "topic name is assembled at runtime, static analysis cannot evaluate it" }));
+      .map((r) => ({ ...r, why: r.expression.startsWith("${")
+        ? "config placeholder with no single value: the key is missing, or its topic differs by Spring profile"
+        : "topic name is assembled at runtime, static analysis cannot evaluate it" }));
 
     const per = hasTest
       ? q(`SELECT m.topic, SUM(m.direction='produce') p, SUM(m.direction='consume') c FROM msg_edges m
@@ -988,7 +990,8 @@ function gapsData(d, n) {
     if (d.prepare("SELECT name FROM sqlite_master WHERE name='msg_topics'").get()) {
       gaps.topics_declared_in_config_but_unused = d.prepare(
         `SELECT t.topic, t.config_key, f.path, t.line FROM msg_topics t JOIN files f ON f.id=t.file_id
-         WHERE t.topic NOT IN (SELECT topic FROM msg_edges) LIMIT ?`).all(n)
+         WHERE t.topic NOT IN (SELECT topic FROM msg_edges)
+         AND t.config_key NOT IN (SELECT via FROM msg_edges WHERE via IS NOT NULL) LIMIT ?`).all(n)
         .map((r) => ({ topic: r.topic, config_key: r.config_key,
           why: `declared at ${r.path}:${r.line} but no producer or consumer references it` }));
     }
@@ -1093,7 +1096,7 @@ tool(server, "message_flow",
           // config is the seam's source of truth: a topic declared there that no
           // code touches is drift, exactly like a table defined but never accessed
           ...(hasDecl ? { declared_in_config_but_unused: cap(d.prepare(
-            "SELECT DISTINCT topic FROM msg_topics WHERE topic NOT IN (SELECT topic FROM msg_edges)").all().map((r) => r.topic)) } : {}),
+            "SELECT DISTINCT topic FROM msg_topics WHERE topic NOT IN (SELECT topic FROM msg_edges) AND config_key NOT IN (SELECT via FROM msg_edges WHERE via IS NOT NULL)").all().map((r) => r.topic)) } : {}),
         },
         busiest_topics: per.sort((a, b) => (b.producers + b.consumers) - (a.producers + a.consumers)).slice(0, 10),
         next: "Full listing: docs/generated/message-flows.md. For the sites on one topic: message_flow topic:<name>.",
