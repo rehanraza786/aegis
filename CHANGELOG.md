@@ -4,6 +4,25 @@ Versions below are the **payload/engine** version (npm `aegis-ariadne`, PyPI
 `aegis-ariadne`, and the `payload_version` that `index_status` reports). The
 VS Code extension versions independently via release tags.
 
+## 0.3.0
+
+- **gRPC seam:** service implementations are endpoints and stub calls are
+  callers, matched on `/Service/Rpc` in the same tables as REST, so `http_map`,
+  the no-caller warning and the graph view cover gRPC. Java `XImplBase`
+  servers and `new*Stub` / injected-stub clients (through `with*()` option
+  chains), Python servicers and stubs; `.proto` rpc names filter stub calls
+  when present.
+- **Spring profiles:** config is no longer flattened across profiles.
+  Placeholders resolve as the default profile: base config wins, profile files
+  and `on-profile` documents only fill keys the base never sets, when every
+  profile agrees. A topic that depends on the active profile is a gap, never a
+  guess, and a profile's topic isn't flagged dead while code reaches its key.
+  The unresolved-topic gap now says which of the two it is.
+- **Token benchmark:** `tests/token_bench.py` measures what an agent reads to
+  answer seam questions with and without Aegis on the fixture (README, Token cost).
+- **MCP Registry:** `server.json` plus ownership markers in both packages; the
+  publish workflow lists the server once npm and PyPI both publish.
+
 ## 0.2.0
 
 The post-review release. Highlights, roughly in the order they landed:

@@ -1,8 +1,9 @@
 {
   "name": "aegis-ariadne",
-  "version": "0.2.0",
+  "version": "0.3.0",
+  "mcpName": "io.github.rehanraza786/aegis",
   "type": "module",
-  "description": "Ariadne: the AEGIS codebase-graph MCP server (Node edition). Indexes code, Kafka topics, DB schema drift, and HTTP seams into SQLite; serves 24 MCP tools to Copilot, Claude, Cursor, or any MCP client.",
+  "description": "Ariadne: the AEGIS codebase-graph MCP server (Node edition). Indexes code, Kafka topics, DB schema drift, and HTTP/gRPC seams into SQLite; serves 24 MCP tools to Copilot, Claude, Cursor, or any MCP client.",
   "license": "MIT",
   "repository": {
     "type": "git",

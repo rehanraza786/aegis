@@ -1,0 +1,29 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.rehanraza786/aegis",
+  "title": "AEGIS Ariadne",
+  "description": "Codebase graph for Copilot: Kafka, DB schema, HTTP and gRPC seams across repos, with file:line.",
+  "repository": {
+    "url": "https://github.com/rehanraza786/aegis",
+    "source": "github"
+  },
+  "version": "0.3.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "aegis-ariadne",
+      "version": "0.3.0",
+      "transport": {
+        "type": "stdio"
+      }
+    },
+    {
+      "registryType": "pypi",
+      "identifier": "aegis-ariadne",
+      "version": "0.3.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

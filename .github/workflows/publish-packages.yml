@@ -9,6 +9,9 @@ name: publish-packages
 #         skipped, not failed, while the secret is absent).
 #   PyPI: configure Trusted Publishing for this repo/workflow on pypi.org
 #         (no secret needed), then set the repo Variable ENABLE_PYPI_PUBLISH=true.
+#   MCP Registry: nothing to set up. Once both packages publish, the server is
+#         listed as io.github.rehanraza786/aegis using this workflow's GitHub
+#         OIDC identity (it lists both packages, so it waits for both).
 on:
   push:
     tags: ["v*"]
@@ -65,3 +68,27 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: payload/ariadne-python/dist
+      # The registry checks that every package in server.json exists and carries the
+      # ownership marker (mcpName in package.json, mcp-name in the PyPI readme), so
+      # it only runs once both packages actually published.
+      - name: Install cosign (verifies mcp-publisher)
+        if: env.NPM_TOKEN != '' && vars.ENABLE_PYPI_PUBLISH == 'true'
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      - name: Publish to the MCP Registry
+        if: env.NPM_TOKEN != '' && vars.ENABLE_PYPI_PUBLISH == 'true'
+        env:
+          MCP_PUBLISHER_VERSION: v1.8.1   # pinned and signature-checked; bump deliberately
+        run: |
+          set -euo pipefail
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" "$archive"
+          tar xzf "$archive" mcp-publisher
+          V="${GITHUB_REF_NAME#v}"
+          jq --arg v "$V" '.version = $v | .packages[].version = $v' server.json > server.tmp && mv server.tmp server.json
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish
