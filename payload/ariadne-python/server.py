@@ -31,7 +31,8 @@ from mcp.types import ToolAnnotations
 from pydantic import AnyUrl
 
 REPO_ROOT = Path(
-    subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+    subprocess.run(["git", "rev-parse", "--show-toplevel"], stdin=subprocess.DEVNULL,
+                   capture_output=True, text=True).stdout.strip()
     or "."
 ).resolve()
 DB_PATH = Path(os.environ.get("ARIADNE_HOME", REPO_ROOT)) / ".ariadne" / "index.db"
@@ -48,7 +49,11 @@ def _porcelain_entries(cwd):
     consumed alongside). Mirrors the indexer, so "dirty" always means the same
     thing on both sides of the stamp."""
     try:
-        r = subprocess.run(["git", "status", "--porcelain", "-z"],
+        # stdin=DEVNULL on every child the server starts while serving: by default the
+        # child inherits stdin, which is the MCP pipe, and on Windows CreateProcess blocks
+        # duplicating that handle while the reader thread sits in ReadFile on it, a
+        # deadlock that hung every tool call that shells out (Linux has no such lock).
+        r = subprocess.run(["git", "status", "--porcelain", "-z"], stdin=subprocess.DEVNULL,
                            capture_output=True, text=True, cwd=cwd, timeout=15)
     except (OSError, subprocess.SubprocessError):
         return []
@@ -94,7 +99,7 @@ def _root_status(cwd, live=False):
     if not live and c and now - c["ts"] < _STATUS_TTL:
         return c
     try:
-        head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True,
+        head = subprocess.run(["git", "rev-parse", "HEAD"], stdin=subprocess.DEVNULL, capture_output=True,
                               text=True, cwd=cwd, timeout=15).stdout.strip() or None
     except (OSError, subprocess.SubprocessError):
         head = None
@@ -458,7 +463,7 @@ def _status_data(live=False):
         fresh = (matched == checked) if checked == len(sha_rows) else None
         head_sha = roots[0]["head_sha"] if len(sha_rows) == 1 else None
     else:  # legacy index without per-root stamps
-        head_sha = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True,
+        head_sha = subprocess.run(["git", "rev-parse", "HEAD"], stdin=subprocess.DEVNULL, capture_output=True,
                                   text=True, cwd=REPO_ROOT).stdout.strip() or None
         fresh = indexed == head_sha
     out = {"files": f, "symbols": s, "edges": e,
@@ -1099,7 +1104,9 @@ def _gaps_data(con, n):
     gaps = {}
     gaps["unresolved_topic_expressions"] = [
         {"expression": r["topic"], "path": r["path"], "line": r["line"],
-         "why": "topic name is assembled at runtime, static analysis cannot evaluate it"}
+         "why": ("config placeholder with no single value: the key is missing, or its topic differs by Spring profile"
+                 if r["topic"].startswith("${")
+                 else "topic name is assembled at runtime, static analysis cannot evaluate it")}
         for r in q("SELECT m.topic, f.path, m.line FROM msg_edges m JOIN files f ON f.id=m.file_id "
                    f"WHERE m.resolved=0{prod} LIMIT ?", n)]
     if has_test:
@@ -1145,7 +1152,8 @@ def _gaps_data(con, n):
              "why": f"declared at {r['path']}:{r['line']} but no producer or consumer references it"}
             for r in q("SELECT t.topic, t.config_key, f.path, t.line FROM msg_topics t "
                        "JOIN files f ON f.id=t.file_id "
-                       "WHERE t.topic NOT IN (SELECT topic FROM msg_edges) LIMIT ?", n)]
+                       "WHERE t.topic NOT IN (SELECT topic FROM msg_edges) "
+                       "AND t.config_key NOT IN (SELECT via FROM msg_edges WHERE via IS NOT NULL) LIMIT ?", n)]
     total = sum(len(v) for v in gaps.values())
     return {
         "summary": (f"{total} things static analysis could not resolve. Investigate the code at each "
@@ -1250,7 +1258,8 @@ def message_flow(topic: str = "") -> str:
                 # config is the seam's source of truth: a topic declared there that
                 # no code touches is drift, like a table defined but never accessed
                 **({"declared_in_config_but_unused": cap([r[0] for r in con.execute(
-                    "SELECT DISTINCT topic FROM msg_topics WHERE topic NOT IN (SELECT topic FROM msg_edges)")])}
+                    "SELECT DISTINCT topic FROM msg_topics WHERE topic NOT IN (SELECT topic FROM msg_edges) "
+                    "AND config_key NOT IN (SELECT via FROM msg_edges WHERE via IS NOT NULL)")])}
                    if has_decl else {}),
             },
             "busiest_topics": [dict(r) for r in sorted(per, key=lambda r: -(r["p"] + r["c"]))[:10]],
@@ -1440,7 +1449,7 @@ def _http_correlation(con, prod_only, has_test):
 
 @mcp.tool(annotations=RO)
 def http_map(path: str = "") -> str:
-    """HTTP seam: REST endpoints correlated with their callers on method + normalized path. No args = full map plus orphans (endpoints NOBODY CALLS, calls hitting no known endpoint). Pass path to filter."""
+    """HTTP and gRPC seam: REST endpoints and gRPC methods (GRPC /Service/Rpc) matched to their callers. No args = full map plus orphans (endpoints NOBODY CALLS, calls hitting no known endpoint). Pass path to filter."""
     from http_extract import paths_match
     con = db()
     if not con.execute("SELECT name FROM sqlite_master WHERE name='http_endpoints'").fetchone():
@@ -1889,7 +1898,7 @@ async def reindex(mode: str = "incremental") -> str:
     def _run():
         try:
             r = subprocess.run([sys.executable, str(REPO_ROOT / ".ariadne" / "indexer.py"), flag],
-                               capture_output=True, text=True, cwd=REPO_ROOT, timeout=600)
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, cwd=REPO_ROOT, timeout=600)
             return (r.stdout + r.stderr).strip() or "done"
         except subprocess.TimeoutExpired:
             return "reindex timed out after 600s; run it manually"
@@ -2215,7 +2224,7 @@ async def resource_graph() -> str:
 
     def _run():
         r = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "graph_export.py")],
-                           capture_output=True, text=True, cwd=REPO_ROOT, timeout=120)
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, cwd=REPO_ROOT, timeout=120)
         if r.returncode != 0:
             raise RuntimeError((r.stderr or r.stdout).strip()[-300:] or "graph export failed")
         return r.stdout.strip().splitlines()[-1]

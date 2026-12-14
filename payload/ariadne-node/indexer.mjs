@@ -13,7 +13,7 @@ const AST_LANGS = new Set(["java", "kotlin", "typescript", "javascript", "python
 let astReady = false;
 import { loadConfigMap, loadConstants, extractKafkaEdges, extractBrokerEdges } from "./kafka.mjs";
 import { isChangelog, extractChangelog, isSchemaFile, extractSchemaDefs, extractEntities, extractDbAccess, extractGenericDbAccess, extractLombokSymbols } from "./db.mjs";
-import { extractJavaHttp, extractTsHttp, extractTsEndpoints, extractPyHttp, normalizePath as normalizeAssertedPath } from "./http.mjs";
+import { extractJavaHttp, extractTsHttp, extractTsEndpoints, extractPyHttp, extractGrpc, extractProtoServices, normalizePath as normalizeAssertedPath } from "./http.mjs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -1177,6 +1177,28 @@ async function kafkaPass(db, scopePrefixes = null) {
     for (const e of r.endpoints) { insEp.run(fid, e.method, e.path, e.norm, e.line, e.detail); eps++; }
     for (const c of r.calls) { insCall.run(fid, c.method, c.path, c.norm, c.line, c.client); hcalls++; }
   }
+  // gRPC seam: service implementations are endpoints, stub calls are callers, in the
+  // same tables (method GRPC, path /Service/Rpc). .proto files name each service's rpcs,
+  // which tells a stub call from any other method call on the stub.
+  // shortcut: an edited .proto doesn't re-extract unchanged client files, so a renamed
+  // rpc's callers refresh on their next edit or a --full run; widen on .proto change if it bites.
+  const protoRpcs = new Map();
+  for (const rel of tracked) {
+    if (!rel.endsWith(".proto")) continue;
+    const text = readText(rel);
+    if (text != null) for (const p of extractProtoServices(text)) protoRpcs.set(p.service, new Set(p.rpcs.map((r) => r.toLowerCase())));
+  }
+  let grpcN = 0;
+  for (const rel of tracked) {
+    if (!/\.(java|py)$/.test(rel) || !inScope(rel)) continue;
+    const text = readText(rel);
+    const fid = idByPath.get(rel)?.id;
+    if (!fid || text == null || !/Grpc\.|_pb2_grpc|Servicer\b/.test(text)) continue;
+    const r = extractGrpc(text, rel.endsWith(".py") ? "py" : "java", protoRpcs);
+    for (const e of r.endpoints) { insEp.run(fid, e.method, e.path, e.norm, e.line, e.detail); eps++; grpcN++; }
+    for (const c of r.calls) { insCall.run(fid, c.method, c.path, c.norm, c.line, c.client); hcalls++; grpcN++; }
+  }
+  if (grpcN) log("INFO", `gRPC: ${grpcN} service methods and stub calls`);
   if (eps || hcalls) log("INFO", `HTTP: ${eps} endpoints, ${hcalls} client calls`);
   for (const p of dirty) {
     const h = idByPath.get(p)?.hash;

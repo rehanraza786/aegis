@@ -208,3 +208,85 @@ def _segs_match(call_norm, ep_norm):
     if len(c) != len(e):
         return False
     return all(s == e[i] or s == "{}" or e[i] == "{}" for i, s in enumerate(c))
+
+
+# ---------- gRPC seam: service implementations are endpoints, stub calls are callers ----------
+# Mirror of the gRPC block in http.mjs: rows land in http_endpoints/http_calls with
+# method GRPC and path /<Service>/<Rpc>, so http_map and the no-caller gap cover gRPC.
+# shortcut: the proto package is dropped from the path, so two packages defining the same
+# service name correlate together; key on the package when a workspace needs it.
+GRPC_JAVA_IMPL_RE = re.compile(r"class\s+\w+[^{]*?\bextends\s+(?:[\w.]*\.)?(\w+)Grpc\.\1ImplBase")
+# unary/server-streaming take (req, StreamObserver); client/bidi streaming return a StreamObserver
+GRPC_JAVA_METHOD_RE = re.compile(r"public\s+(?:void\s+(\w+)\s*\([^)]*StreamObserver|StreamObserver\s*<[^>]*>\s+(\w+)\s*\(\s*(?:final\s+)?StreamObserver)")
+GRPC_JAVA_STUB_VAR_RE = re.compile(r"(\w+)\s*=\s*(?:[\w.]*\.)?(\w+)Grpc\.new(?:Blocking|Future)?Stub\s*\(")
+GRPC_JAVA_STUB_FIELD_RE = re.compile(r"(?:[\w.]*\.)?(\w+)Grpc\.\1(?:Blocking|Future)?Stub\s+(\w+)\s*[;=]")
+GRPC_PY_SERVICER_RE = re.compile(r"class\s+\w+\s*\(\s*(?:\w+\.)?(\w+)Servicer\s*\)\s*:")
+GRPC_PY_METHOD_RE = re.compile(r"def\s+(\w+)\s*\(\s*self\s*,\s*\w+\s*,\s*context\s*\)")
+GRPC_PY_STUB_VAR_RE = re.compile(r"(\w+)\s*=\s*(?:\w+\.)?(\w+)Stub\s*\(")
+NOT_RPC = {"toString", "hashCode", "equals", "getChannel", "getCallOptions", "build"}
+
+
+def _rpc_name(m):
+    return m[:1].upper() + m[1:]
+
+
+def extract_proto_services(text):
+    """.proto: [(service, [rpc names])], so stub calls can be told from other method calls."""
+    out = []
+    for m in re.finditer(r"\bservice\s+(\w+)\s*\{", text):
+        depth, i = 1, m.end()
+        while i < len(text) and depth:
+            depth += 1 if text[i] == "{" else -1 if text[i] == "}" else 0
+            i += 1
+        out.append((m.group(1), re.findall(r"\brpc\s+(\w+)\s*\(", text[m.end():i])))
+    return out
+
+
+def extract_grpc(text, lang, proto_rpcs=None):
+    """Java or Python file -> (endpoints, calls). proto_rpcs: {service: set(lowercased rpc)}."""
+    proto_rpcs = proto_rpcs or {}
+    endpoints, calls = [], []
+
+    def ep(svc, m, idx, detail):
+        path = f"/{svc}/{_rpc_name(m)}"
+        endpoints.append({"method": "GRPC", "path": path, "norm": path, "line": _line(text, idx), "detail": detail})
+
+    def is_rpc(svc, m):
+        if svc in proto_rpcs:
+            return m.lower() in proto_rpcs[svc]
+        return not re.match(r"with[A-Z]", m) and m not in NOT_RPC
+
+    stubs = {}  # variable -> (service, idx)
+    if lang == "java":
+        impl = GRPC_JAVA_IMPL_RE.search(text)
+        if impl:
+            for m in GRPC_JAVA_METHOD_RE.finditer(text):
+                if m.start() > impl.start():
+                    ep(impl.group(1), m.group(1) or m.group(2), m.start(), "gRPC Java ImplBase")
+        for m in GRPC_JAVA_STUB_VAR_RE.finditer(text):
+            stubs[m.group(1)] = (m.group(2), m.start())
+        for m in GRPC_JAVA_STUB_FIELD_RE.finditer(text):
+            stubs.setdefault(m.group(2), (m.group(1), m.start()))
+    else:
+        if "grpc" not in text:  # evidence gate: Servicer/Stub alone is not gRPC
+            return endpoints, calls
+        for s in GRPC_PY_SERVICER_RE.finditer(text):
+            for m in GRPC_PY_METHOD_RE.finditer(text, s.start()):
+                ep(s.group(1), m.group(1), m.start(), "gRPC Python servicer")
+        for m in GRPC_PY_STUB_VAR_RE.finditer(text):
+            stubs[m.group(1)] = (m.group(2), m.start())
+    client = "gRPC stub (Java)" if lang == "java" else "gRPC stub (Python)"
+    for v, (svc, idx) in stubs.items():
+        # stub.rpc(...), through any with*(...) option chain; Python also stub.Rpc.future(...)
+        rx = re.compile(r"\b" + re.escape(v) + r"\s*((?:\.\s*with\w+\s*\([^()]*(?:\([^()]*\)[^()]*)*\)\s*)*)\.\s*(\w+)\s*(?:\.\s*(?:future|with_call)\s*)?\(")
+        found = False
+        for m in rx.finditer(text):
+            if not is_rpc(svc, m.group(2)):
+                continue
+            path = f"/{svc}/{_rpc_name(m.group(2))}"
+            calls.append({"method": "GRPC", "path": path, "norm": path, "line": _line(text, m.start()), "client": client})
+            found = True
+        # a stub whose calls the parser can't see still names the service it depends on
+        if not found:
+            calls.append({"method": "GRPC", "path": f"/{svc}/…", "norm": f"/{svc}/{{**}}", "line": _line(text, idx), "client": client})
+    return endpoints, calls

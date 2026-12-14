@@ -187,7 +187,9 @@ gaps = {
         for r in mrows if not r["resolved"] and not (HAS_TEST and r["is_test"])][:MAX_ITEMS],
     "topics_declared_in_config_but_unused": [
         {"topic": r["topic"], "config_key": r["config_key"], "path": r["path"], "line": r["line"]}
-        for r in decl_rows if r["topic"] not in by_topic][:MAX_ITEMS],
+        # a profile's topic is not dead when code reaches its key through a ${placeholder}
+        for r in decl_rows if r["topic"] not in by_topic
+        and not any(m["via"] == r["config_key"] for m in mrows)][:MAX_ITEMS],
 }
 
 # ---- dismissals: triaged gaps mute but stay auditable ----

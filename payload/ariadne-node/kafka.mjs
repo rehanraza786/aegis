@@ -54,38 +54,65 @@ const PRODUCER_RECORD_RE = /new\s+ProducerRecord\s*<[^>]*>\s*\(\s*([^,)]+)/g;
 // value forms: Java array {"a","b"}, Kotlin array ["a","b"], or a bare expression
 const TOPICS_ATTR_RE = /topics\s*=\s*(\{(?:[^{}]|\$\{[^}]*\})*\}|\[(?:[^\[\]]|\$\{[^}]*\})*\]|(?:[^,)]|\$\{[^}]*\})+)/;
 
-/** Flatten application.yaml/.properties files into { "a.b.c": "value" }. */
+const PROFILE_FILE_RE = /(^|\/)(application|bootstrap)-[^/]+\.(ya?ml|properties)$/;
+const PROFILE_KEYS = ["spring.config.activate.on-profile", "spring.profiles"];
+
+/** One config file -> its documents (YAML `---`, properties `#---`), each a flat Map. */
+function configDocs(rel, text) {
+  const docs = [new Map()];
+  if (rel.endsWith(".properties")) {
+    // split on \r?\n: Windows checkouts/editors produce CRLF, and in JS regex
+    // `.` excludes \r while `$` only matches true end-of-string, so a stray
+    // \r makes every value line silently fail to parse.
+    for (const line of text.split(/\r?\n/)) {
+      if (/^\s*#---\s*$/.test(line)) { docs.push(new Map()); continue; }
+      const m = line.match(/^\s*([\w.\-\[\]]+)\s*[=:]\s*(.+?)\s*$/);
+      if (m && !line.trim().startsWith("#")) docs.at(-1).set(m[1], m[2]);
+    }
+    return docs;
+  }
+  // minimal YAML flattener: indentation-based, scalars only (enough for topic keys)
+  let stack = [];
+  for (const raw of text.split(/\r?\n/)) {
+    if (raw.trim() === "---") { docs.push(new Map()); stack = []; continue; }
+    if (!raw.trim() || raw.trim().startsWith("#")) continue;
+    const indent = raw.match(/^ */)[0].length;
+    const m = raw.match(/^\s*([\w.\-\[\]"']+)\s*:\s*(.*)$/);
+    if (!m) continue;
+    const key = m[1].replace(/['"]/g, "");
+    while (stack.length && stack[stack.length - 1].indent >= indent) stack.pop();
+    const full = [...stack.map((s) => s.key), key].join(".");
+    const value = m[2].trim().replace(/^['"]|['"]$/g, "");
+    if (value && !value.startsWith("#")) docs.at(-1).set(full, value.split(" #")[0].trim());
+    stack.push({ key, indent });
+  }
+  return docs;
+}
+
+/** Flatten application.yaml/.properties files into { "a.b.c": "value" }.
+ *  Profile-aware: base config (Spring's default profile) always wins; an
+ *  application-<profile> file or a `spring.config.activate.on-profile` document
+ *  only fills keys the base never sets, and only when every profile agrees. A key
+ *  whose value depends on the active profile stays unresolved, a gap, never a
+ *  guess (flattening every profile into one map let a dev topic name replace
+ *  the real one). Parity: load_config_map (Python). */
 export function loadConfigMap(repoRoot, trackedFiles, log = () => {}) {
   const map = new Map();
+  const profiled = new Map(); // key -> Set of values across profile documents
   for (const rel of trackedFiles) {
     if (!CONFIG_FILE_RE.test(rel)) continue;
     let text;
     try { text = fs.readFileSync(path.join(repoRoot, rel), "utf8"); } catch { continue; }
-    if (rel.endsWith(".properties")) {
-      // split on \r?\n: Windows checkouts/editors produce CRLF, and in JS regex
-      // `.` excludes \r while `$` only matches true end-of-string, so a stray
-      // \r makes every value line silently fail to parse.
-      for (const line of text.split(/\r?\n/)) {
-        const m = line.match(/^\s*([\w.\-\[\]]+)\s*[=:]\s*(.+?)\s*$/);
-        if (m && !line.trim().startsWith("#")) map.set(m[1], m[2]);
-      }
-    } else {
-      // minimal YAML flattener: indentation-based, scalars only (enough for topic keys)
-      const stack = [];
-      for (const raw of text.split(/\r?\n/)) {
-        if (!raw.trim() || raw.trim().startsWith("#") || raw.trim() === "---") continue;
-        const indent = raw.match(/^ */)[0].length;
-        const m = raw.match(/^\s*([\w.\-\[\]"']+)\s*:\s*(.*)$/);
-        if (!m) continue;
-        const key = m[1].replace(/['"]/g, "");
-        while (stack.length && stack[stack.length - 1].indent >= indent) stack.pop();
-        const full = [...stack.map((s) => s.key), key].join(".");
-        const value = m[2].trim().replace(/^['"]|['"]$/g, "");
-        if (value && !value.startsWith("#")) map.set(full, value.split(" #")[0].trim());
-        stack.push({ key, indent });
+    const profileFile = PROFILE_FILE_RE.test(rel);
+    for (const doc of configDocs(rel, text)) {
+      const isProfile = profileFile || PROFILE_KEYS.some((k) => doc.has(k));
+      for (const [k, v] of doc) {
+        if (!isProfile) map.set(k, v);
+        else (profiled.get(k) ?? profiled.set(k, new Set()).get(k)).add(v);
       }
     }
   }
+  for (const [k, vals] of profiled) if (!map.has(k) && vals.size === 1) map.set(k, [...vals][0]);
   log("INFO", `Kafka: loaded ${map.size} config properties`);
   return map;
 }

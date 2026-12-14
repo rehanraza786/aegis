@@ -869,7 +869,7 @@ def kafka_pass(con, scope_prefixes=None):
     from db_extract import (is_changelog, extract_changelog, is_schema_file, extract_schema_defs,
                             extract_entities, extract_db_access, extract_generic_db_access,
                             extract_lombok_symbols)
-    from http_extract import extract_java_http, extract_ts_http, extract_ts_endpoints, extract_py_http
+    from http_extract import extract_java_http, extract_ts_http, extract_ts_endpoints, extract_py_http, extract_grpc, extract_proto_services
     tracked = list(repo_files())
     cfg = load_config_map(REPO_ROOT, tracked, log)
     rows = con.execute("SELECT id, path, hash FROM files").fetchall()
@@ -1297,6 +1297,39 @@ def kafka_pass(con, scope_prefixes=None):
             con.execute("INSERT INTO http_calls(file_id, method, path, norm, line, client) VALUES(?,?,?,?,?,?)",
                         (fid, c["method"], c["path"], c["norm"], c["line"], c["client"]))
             hcalls += 1
+    # gRPC seam: service implementations are endpoints, stub calls are callers, in the
+    # same tables (method GRPC, path /Service/Rpc). Mirror of the gRPC block in indexer.mjs.
+    # shortcut: an edited .proto doesn't re-extract unchanged client files, so a renamed
+    # rpc's callers refresh on their next edit or a --full run; widen on .proto change if it bites.
+    proto_rpcs = {}
+    for rel in tracked:
+        if not rel.endswith(".proto"):
+            continue
+        text = read_text(rel)
+        if text is not None:
+            for svc, rpcs in extract_proto_services(text):
+                proto_rpcs[svc] = {r.lower() for r in rpcs}
+    grpc_n = 0
+    for rel in tracked:
+        if not rel.endswith((".java", ".py")) or not in_scope(rel):
+            continue
+        text = read_text(rel)
+        fid = id_by_path.get(rel)
+        if not fid or text is None or not re.search(r"Grpc\.|_pb2_grpc|Servicer\b", text):
+            continue
+        g_eps, g_calls = extract_grpc(text, "py" if rel.endswith(".py") else "java", proto_rpcs)
+        for e in g_eps:
+            con.execute("INSERT INTO http_endpoints(file_id, method, path, norm, line, detail) VALUES(?,?,?,?,?,?)",
+                        (fid, e["method"], e["path"], e["norm"], e["line"], e["detail"]))
+            eps += 1
+            grpc_n += 1
+        for c in g_calls:
+            con.execute("INSERT INTO http_calls(file_id, method, path, norm, line, client) VALUES(?,?,?,?,?,?)",
+                        (fid, c["method"], c["path"], c["norm"], c["line"], c["client"]))
+            hcalls += 1
+            grpc_n += 1
+    if grpc_n:
+        log.info("gRPC: %d service methods and stub calls", grpc_n)
     if eps or hcalls:
         log.info("HTTP: %d endpoints, %d client calls", eps, hcalls)
     for p in dirty:

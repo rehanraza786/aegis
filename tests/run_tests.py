@@ -167,8 +167,16 @@ public class PaymentEntity {
   </changeSet>
 </databaseChangeLog>
 """)
+    # a dev profile DOCUMENT in the same file renames the topic, and a prod profile
+    # FILE does too: base config must still win (flattening every profile into one
+    # map let the last profile replace the real name). audit-topic exists only in
+    # profiles and differs between them, so it must stay an unresolved gap.
     w(o / "src/main/resources/application.yaml",
-      "app:\n  kafka:\n    payments-topic: payments.completed\n    orders-topic: orders.created\n")
+      "app:\n  kafka:\n    payments-topic: payments.completed\n    orders-topic: orders.created\n"
+      "---\nspring:\n  config:\n    activate:\n      on-profile: dev\n"
+      "app:\n  kafka:\n    payments-topic: payments.completed.dev\n    audit-topic: audit.dev\n")
+    w(o / "src/main/resources/application-prod.yaml",
+      "app:\n  kafka:\n    payments-topic: payments.completed.prod\n    audit-topic: audit.prod\n")
 
     # ---- billing-service: listener + placeholder producer + dao + SQL changelog ----
     b = ws / "billing-service"
@@ -192,6 +200,41 @@ CREATE TABLE payments (id BIGINT PRIMARY KEY, order_id BIGINT);
 """)
     w(b / "src/main/resources/application.yaml",
       "app:\n  kafka:\n    payments-topic: payments.completed\n    refunds-topic: refunds.requested\n")
+    # ---- gRPC seam: proto + Java service, a Java stub through a with*() chain,
+    # and a Python stub in another repo; one rpc nobody calls
+    w(o / "src/main/proto/order_query.proto", """syntax = "proto3";
+package acme.orders;
+service OrderQuery {
+  rpc GetOrder (OrderId) returns (Order);
+  rpc ListOrders (Empty) returns (stream Order) { option deprecated = true; }
+  rpc Unused (Empty) returns (Empty);
+}
+""")
+    w(o / "src/main/java/com/acme/OrderQueryService.java", """package com.acme;
+@GrpcService
+public class OrderQueryService extends OrderQueryGrpc.OrderQueryImplBase {
+  @Override
+  public void getOrder(OrderId req, StreamObserver<Order> out) { out.onNext(repo.find(req)); out.onCompleted(); }
+  @Override
+  public void listOrders(Empty req, StreamObserver<Order> out) { repo.all().forEach(out::onNext); out.onCompleted(); }
+  @Override
+  public void unused(Empty req, StreamObserver<Empty> out) { out.onCompleted(); }
+}
+""")
+    w(b / "src/main/java/com/acme/OrderLookup.java", """package com.acme;
+public class OrderLookup {
+  private final OrderQueryGrpc.OrderQueryBlockingStub orders = OrderQueryGrpc.newBlockingStub(channel);
+  public Order find(long id) {
+    return orders.withDeadlineAfter(2, TimeUnit.SECONDS).getOrder(OrderId.newBuilder().setId(id).build());
+  }
+}
+""")
+    w(b.parent / "order-service" / "src/main/java/com/acme/ProfiledAuditPublisher.java", """package com.acme;
+public class ProfiledAuditPublisher {
+  private final KafkaTemplate<String, Object> kafkaTemplate;
+  public void publish(Object e) { kafkaTemplate.send("${app.kafka.audit-topic}", e); }
+}
+""")
     w(b / "src/main/java/com/acme/AuditForwarder.java", """package com.acme;
 public class AuditForwarder {
   private final JmsTemplate jmsTemplate;
@@ -235,6 +278,13 @@ export async function wire(ch) {
   ch.sendToQueue("emails.outbound", Buffer.from("hi"));
 }
 """)
+    w(f / "api-py/order_client.py", '''import grpc
+import order_query_pb2_grpc
+
+stub = order_query_pb2_grpc.OrderQueryStub(grpc.insecure_channel("orders:9090"))
+for o in stub.ListOrders(Empty()):
+    print(o)
+''')
     w(f / "api-py/main.py", '''import requests
 from fastapi import FastAPI
 app = FastAPI()
@@ -463,6 +513,19 @@ def egress_gate():
           "StdioServerTransport" in nsv and not re.search(r"SSEServerTransport|StreamableHTTPServerTransport", nsv))
     check("python server is stdio-only (no HTTP/SSE transport constructed)",
           "stdio" in psv and not re.search(r"sse_app|streamable_http|uvicorn", psv))
+    # Every child the python server starts must get its own stdin: an inherited stdin is
+    # the MCP pipe, and on Windows starting the child then deadlocks against the thread
+    # reading it (the windows/python CI job hung for hours). Linux can't show this, so pin it.
+    runs = []
+    for m in re.finditer(r"subprocess\.(?:run|Popen|check_output|call)\(", psv):
+        depth, i = 1, m.end()
+        while depth and i < len(psv):  # read the whole call, nested parens included
+            depth += {"(": 1, ")": -1}.get(psv[i], 0)
+            i += 1
+        runs.append(psv[m.end():i])
+    check("python server gives every child process stdin=DEVNULL (Windows pipe deadlock)",
+          runs and all("stdin=subprocess.DEVNULL" in r for r in runs),
+          f"{sum('stdin=subprocess.DEVNULL' not in r for r in runs)} of {len(runs)} calls missing it")
     # Webview CSP: nothing loads, nothing phones home, scripts are nonce-gated.
     gv = (TOOLKIT / "extension/graph-view.html").read_text(encoding="utf-8", errors="replace")
     check("webview CSP pins default-src 'none' with nonce'd scripts",
@@ -536,6 +599,12 @@ def main():
           len(q("SELECT DISTINCT direction FROM msg_edges WHERE topic='orders.created'")) == 2)
     check("kafka yaml placeholder (payments.completed)",
           q("SELECT 1 FROM msg_edges WHERE topic='payments.completed' AND via LIKE '%payments-topic%'") != [])
+    check("spring profiles: base topic wins over a profile document and a profile file",
+          q("SELECT 1 FROM msg_edges WHERE topic IN ('payments.completed.dev','payments.completed.prod')") == [])
+    check("spring profiles: a topic that differs by profile is UNRESOLVED, not guessed",
+          q("SELECT 1 FROM msg_edges m JOIN files f ON f.id=m.file_id "
+            "WHERE f.path LIKE '%ProfiledAuditPublisher.java' AND m.resolved=0 AND m.via='app.kafka.audit-topic'") != []
+          and q("SELECT 1 FROM msg_edges WHERE topic IN ('audit.dev','audit.prod')") == [])
     check("liquibase changeset tagged",
           q("SELECT 1 FROM db_defs WHERE tbl='orders' AND changeset='alice:001'") != [])
     check("db drift (legacy_invoices)",
@@ -679,6 +748,13 @@ const out = { mf: mf.length, dm: dm.length, hm: hm.length,
   dmProd: JSON.parse(dm).summary.includes("more only in tests"),
   testUnmatched: tun.some((x) => (x.test_unmatched_calls || []).some((s) => s.includes("orders.spec.ts") && s.includes("[TEST]")))
     && !tun.some((x) => (x.unmatched_calls || []).some((s) => s.includes("/internal/testing"))) };
+const PROFILE_TOPICS = ["payments.completed.prod", "audit.dev", "audit.prod"];
+const mfDecl = JSON.parse(mf).warnings.declared_in_config_but_unused || [];
+const ggDecl = (JSON.parse(await call("graph_gaps", { limit: 60 })).topics_declared_in_config_but_unused || []).map((g) => g.topic);
+const hg = JSON.parse(await call("http_map", { path: "/OrderQuery/GetOrder" }));
+out.grpcMap = hg.some((x) => x.endpoint === "GRPC /OrderQuery/GetOrder" && (x.callers || []).some((c) => c.includes("OrderLookup.java")));
+out.profileDecl = mfDecl.includes("refunds.requested") && !mfDecl.some((t) => PROFILE_TOPICS.includes(t))
+  && ggDecl.includes("refunds.requested") && !ggDecl.some((t) => PROFILE_TOPICS.includes(t));
 console.log("SCALE:" + JSON.stringify(out));
 await c.close();
 """)
@@ -701,6 +777,10 @@ await c.close();
         check("test consumer routed to test_usage, labeled [TEST]", sc_res.get("orphanTest") is True)
         check("db_map headline counts production tables only", sc_res.get("dmProd") is True)
         check("test-only external call listed and labeled, never a warning", sc_res.get("testUnmatched") is True)
+        check("spring profiles: a profile's topic reached through a used key is not reported dead",
+              sc_res.get("profileDecl") is True, str(sc_res.get("profileDecl")))
+        check("http_map pairs a gRPC service method with its stub caller across repos",
+              sc_res.get("grpcMap") is True, str(sc_res.get("grpcMap")))
     else:
         code, osc2 = run([py, "-c",
             "import sys, os, json; os.chdir(r'" + str(ws) + "'); sys.path.insert(0, r'" + str(ar) + "'); "
@@ -720,7 +800,14 @@ await c.close();
             "'orphanTest': 'OrphanConsumerIT' in tu and '[TEST]' in tu, "
             "'dmProd': 'more only in tests' in json.loads(dm)['summary'], "
             "'testUnmatched': any('orders.spec.ts' in s and '[TEST]' in s for x in tun for s in x.get('test_unmatched_calls', [])) "
-            "and not any('/internal/testing' in s for x in tun for s in x.get('unmatched_calls', []))}))"], ws)
+            "and not any('/internal/testing' in s for x in tun for s in x.get('unmatched_calls', [])), "
+            "'grpcMap': any(x.get('endpoint') == 'GRPC /OrderQuery/GetOrder' and any('OrderLookup.java' in c for c in x.get('callers', [])) "
+            "for x in json.loads(server.http_map(path='/OrderQuery/GetOrder'))), "
+            "'profileDecl': (lambda md, gd, pt: 'refunds.requested' in md and not any(t in pt for t in md) "
+            "and 'refunds.requested' in gd and not any(t in pt for t in gd))("
+            "json.loads(mf)['warnings'].get('declared_in_config_but_unused', []), "
+            "[g['topic'] for g in json.loads(server.graph_gaps(limit=60)).get('topics_declared_in_config_but_unused', [])], "
+            "('payments.completed.prod', 'audit.dev', 'audit.prod'))}))"], ws)
         m = re.search(r"SCALE:(\{.*\})", osc2)
         import json as _j
         sc_res = _j.loads(m.group(1)) if m else {}
@@ -738,6 +825,10 @@ await c.close();
         check("test consumer routed to test_usage, labeled [TEST]", sc_res.get("orphanTest") is True)
         check("db_map headline counts production tables only", sc_res.get("dmProd") is True)
         check("test-only external call listed and labeled, never a warning", sc_res.get("testUnmatched") is True)
+        check("spring profiles: a profile's topic reached through a used key is not reported dead",
+              sc_res.get("profileDecl") is True, str(sc_res.get("profileDecl")))
+        check("http_map pairs a gRPC service method with its stub caller across repos",
+              sc_res.get("grpcMap") is True, str(sc_res.get("grpcMap")))
 
     # ---- performance: extraction is scoped to changed FILES, and loses no rows ----
     before = sqlite3.connect(ws / ".ariadne" / "index.db")
@@ -1185,6 +1276,9 @@ await c.close();
           any(t.get("config_keys") for t in gx.get("topics", []))
           and any(g.get("topic") == "refunds.requested"
                   for g in gx.get("gaps", {}).get("topics_declared_in_config_but_unused", [])))
+    check("graph export: a profile's topic is not dead when its config key is in use",
+          not any(g.get("topic") in ("payments.completed.prod", "audit.dev", "audit.prod")
+                  for g in gx.get("gaps", {}).get("topics_declared_in_config_but_unused", [])))
     gf = gx.get("generated_from", {})
     check("graph export: freshness verified per root (fresh=True right after indexing)",
           gf.get("fresh") is True and bool(gf.get("indexed_sha")),
@@ -1382,6 +1476,16 @@ await c.close();
     check("jmsTemplate no longer masquerades as kafka",
           q3("SELECT 1 FROM msg_edges WHERE topic='audit.q' AND system='jms' AND direction='produce'") != []
           and q3("SELECT 1 FROM msg_edges WHERE topic='audit.q' AND system='kafka'") == [])
+    check("grpc service methods are endpoints (Java ImplBase)",
+          q3("SELECT 1 FROM http_endpoints WHERE method='GRPC' AND norm='/OrderQuery/GetOrder' AND detail LIKE 'gRPC Java%'") != [])
+    check("grpc java stub call correlates through a withDeadlineAfter chain",
+          q3("SELECT 1 FROM http_calls WHERE method='GRPC' AND norm='/OrderQuery/GetOrder' AND client='gRPC stub (Java)'") != []
+          and q3("SELECT 1 FROM http_calls WHERE method='GRPC' AND norm LIKE '%WithDeadline%'") == [])
+    check("grpc crosses languages (python stub -> java service)",
+          q3("SELECT 1 FROM http_calls WHERE method='GRPC' AND norm='/OrderQuery/ListOrders' AND client='gRPC stub (Python)'") != [])
+    check("grpc rpc nobody calls stays an endpoint with no caller",
+          q3("SELECT 1 FROM http_endpoints WHERE method='GRPC' AND norm='/OrderQuery/Unused'") != []
+          and q3("SELECT 1 FROM http_calls WHERE norm='/OrderQuery/Unused'") == [])
     check("config-declared topics recorded with their keys",
           q3("SELECT 1 FROM msg_topics WHERE topic='orders.created' AND config_key LIKE '%orders-topic'") != [])
     check("declared-but-unused topic detectable (refunds.requested)",

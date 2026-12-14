@@ -50,8 +50,55 @@ LITERAL_RE = re.compile(r'"([^"]+)"')
 PLACEHOLDER_RE = re.compile(r"^\$\{([^:}]+)(?::([^}]*))?\}$")
 
 
+PROFILE_FILE_RE = re.compile(r"(^|/)(application|bootstrap)-[^/]+\.(ya?ml|properties)$")
+PROFILE_KEYS = ("spring.config.activate.on-profile", "spring.profiles")
+
+
+def _config_docs(rel, text):
+    """One config file -> its documents (YAML `---`, properties `#---`), each a flat dict."""
+    docs = [{}]
+    if rel.endswith(".properties"):
+        for line in text.splitlines():
+            if re.match(r"^\s*#---\s*$", line):
+                docs.append({})
+                continue
+            m = re.match(r"^\s*([\w.\-\[\]]+)\s*[=:]\s*(.+?)\s*$", line)
+            if m and not line.strip().startswith("#"):
+                docs[-1][m.group(1)] = m.group(2)
+        return docs
+    stack = []
+    for raw in text.splitlines():
+        st = raw.strip()
+        if st == "---":
+            docs.append({})
+            stack = []
+            continue
+        if not st or st.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        m = re.match(r"^\s*([\w.\-\[\]\"']+)\s*:\s*(.*)$", raw)
+        if not m:
+            continue
+        key = m.group(1).strip("'\"")
+        while stack and stack[-1][1] >= indent:
+            stack.pop()
+        full = ".".join([k for k, _ in stack] + [key])
+        value = m.group(2).strip().strip("'\"")
+        if value and not value.startswith("#"):
+            docs[-1][full] = value.split(" #")[0].strip()
+        stack.append((key, indent))
+    return docs
+
+
 def load_config_map(repo_root, tracked, log):
+    """Flatten application.yaml/.properties into {"a.b.c": "value"}, profile-aware:
+    base config (Spring's default profile) always wins; an application-<profile>
+    file or a `spring.config.activate.on-profile` document only fills keys the
+    base never sets, and only when every profile agrees. A key whose value
+    depends on the active profile stays unresolved, a gap, never a guess.
+    Parity: loadConfigMap (Node)."""
     cfg = {}
+    profiled = {}  # key -> set of values across profile documents
     for rel in tracked:
         if not CONFIG_FILE_RE.search(rel):
             continue
@@ -59,29 +106,17 @@ def load_config_map(repo_root, tracked, log):
             text = (Path(repo_root) / rel).read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        if rel.endswith(".properties"):
-            for line in text.splitlines():
-                m = re.match(r"^\s*([\w.\-\[\]]+)\s*[=:]\s*(.+?)\s*$", line)
-                if m and not line.strip().startswith("#"):
-                    cfg[m.group(1)] = m.group(2)
-        else:
-            stack = []
-            for raw in text.splitlines():
-                st = raw.strip()
-                if not st or st.startswith("#") or st == "---":
-                    continue
-                indent = len(raw) - len(raw.lstrip(" "))
-                m = re.match(r"^\s*([\w.\-\[\]\"']+)\s*:\s*(.*)$", raw)
-                if not m:
-                    continue
-                key = m.group(1).strip("'\"")
-                while stack and stack[-1][1] >= indent:
-                    stack.pop()
-                full = ".".join([k for k, _ in stack] + [key])
-                value = m.group(2).strip().strip("'\"")
-                if value and not value.startswith("#"):
-                    cfg[full] = value.split(" #")[0].strip()
-                stack.append((key, indent))
+        profile_file = bool(PROFILE_FILE_RE.search(rel))
+        for doc in _config_docs(rel, text):
+            is_profile = profile_file or any(k in doc for k in PROFILE_KEYS)
+            for k, v in doc.items():
+                if is_profile:
+                    profiled.setdefault(k, set()).add(v)
+                else:
+                    cfg[k] = v
+    for k, vals in profiled.items():
+        if k not in cfg and len(vals) == 1:
+            cfg[k] = next(iter(vals))
     log.info("Kafka: loaded %d config properties", len(cfg))
     return cfg
 

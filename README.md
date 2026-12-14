@@ -6,7 +6,7 @@
 
 Agentic Engineering Guardrails & Intelligence System. A local codebase graph, a set of MCP tools, and a handful of skills and agents that make GitHub Copilot behave like it actually knows your repositories.
 
-Built first for a specific kind of codebase — Java/Kotlin on Spring Boot, TypeScript/React on the front end, Kafka between services, Liquibase for schema, Lombok everywhere, several repos in one VS Code workspace, GitLab CI — and grown outward from it: Express/Nest/Flask/FastAPI endpoints, Rabbit/SQS/NATS, Flyway/Prisma/Rails/Alembic migrations, GitHub Actions, and installs for Claude Code, Cursor, and AGENTS.md hosts are first-class now too. Where it's still blind, the extraction layers are pluggable and the graph says so rather than guessing.
+Built first for a specific kind of codebase — Java/Kotlin on Spring Boot, TypeScript/React on the front end, Kafka between services, Liquibase for schema, Lombok everywhere, several repos in one VS Code workspace, GitLab CI — and grown outward from it: Express/Nest/Flask/FastAPI endpoints, gRPC services, Rabbit/SQS/NATS, Flyway/Prisma/Rails/Alembic migrations, GitHub Actions, and installs for Claude Code, Cursor, and AGENTS.md hosts are first-class now too. Where it's still blind, the extraction layers are pluggable and the graph says so rather than guessing.
 
 MIT licensed. Runs entirely on your machines. No telemetry, no accounts, no API keys required.
 
@@ -72,10 +72,10 @@ That first drift warning is the bug that bites you in staging. It's now a tool c
 ## Install
 
 ```
-code --install-extension aegis-toolkit-0.1.0.vsix
+code --install-extension aegis-toolkit-0.3.0.vsix
 ```
 
-Grab the `.vsix` from the Releases page, or use VS Code: Extensions -> `...` -> *Install from VSIX*.
+Grab the latest `.vsix` from the [Releases page](https://github.com/rehanraza786/aegis/releases/latest), or use VS Code: Extensions -> `...` -> *Install from VSIX*.
 
 Open your workspace. One repo or a folder of repos both work. The extension offers to set itself up; accept, and approve the terminal step, which builds the index and installs git hooks. Then open Copilot Chat in agent mode.
 
@@ -154,7 +154,7 @@ Twenty-four, served over MCP by `ariadne`. You won't type these yourself; they'r
 
 **Structure and impact**: `dependencies` · `blast_radius` · `find_callers` · `find_callees` · `find_references` (SCIP, compiler-grade) · `goto_definition`
 
-**System seams**: `message_flow` (Kafka) · `db_map` (Liquibase ↔ code, with drift) · `http_map` (endpoints ↔ callers)
+**System seams**: `message_flow` (Kafka) · `db_map` (Liquibase ↔ code, with drift) · `http_map` (REST and gRPC endpoints ↔ callers)
 
 **Knowledge and memory**: `explain` · `save_insight` · `decisions` · `decision_trace` · `save_decision`
 
@@ -174,11 +174,13 @@ Two are worth knowing by name:
 
 **Compiler-grade references**: `scip-java` and `scip-typescript` run in CI and their output is ingested into the same database, giving `find_references` real type resolution. That includes Lombok-generated members, since `scip-java` runs inside your Maven or Gradle build where Lombok's annotation processor actually executes. Both build systems are autodetected; it just needs a JDK.
 
-**Messaging**: `@KafkaListener`, `consumer.subscribe`, `*Template.send`, `ProducerRecord` — plus RabbitMQ/JMS via `@RabbitListener`/`@JmsListener` and receiver-classified templates (`rabbitTemplate.send` is a *rabbit* edge, not a fake Kafka one), amqplib and pika, boto3 SQS queues, and NATS, each labeled with its `system` everywhere it appears. Topic names resolve three ways: string literals, `static final String` / `const val` constants collected repo-wide, and `${config.key}` placeholders looked up in a flattened parse of every `application*.yaml|properties` in the workspace. That third one is what correlates a producer and consumer when neither mentions the topic literally. And the config itself is treated as the seam's source of truth: topic-ish keys are recorded as *declarations*, so a topic declared in config that no code touches is flagged (the messaging twin of table drift), and a site that hardcodes a name its config already declares gets a hoist-to-config note. What it *can't* evaluate (a topic assembled at runtime) it reports as a gap rather than guessing (see below).
+**Messaging**: `@KafkaListener`, `consumer.subscribe`, `*Template.send`, `ProducerRecord` — plus RabbitMQ/JMS via `@RabbitListener`/`@JmsListener` and receiver-classified templates (`rabbitTemplate.send` is a *rabbit* edge, not a fake Kafka one), amqplib and pika, boto3 SQS queues, and NATS, each labeled with its `system` everywhere it appears. Topic names resolve three ways: string literals, `static final String` / `const val` constants collected repo-wide, and `${config.key}` placeholders looked up in every `application*.yaml|properties` in the workspace. That third one is what correlates a producer and consumer when neither mentions the topic literally. Placeholders resolve the way Spring's default profile would: base config wins, and an `application-<profile>` file or a `spring.config.activate.on-profile` document only fills keys the base never sets, and only when every profile agrees. A topic whose name depends on the active profile is reported as a gap rather than guessed, and a profile's topic name isn't flagged as dead while code reaches its key. And the config itself is treated as the seam's source of truth: topic-ish keys are recorded as *declarations*, so a topic declared in config that no code touches is flagged (the messaging twin of table drift), and a site that hardcodes a name its config already declares gets a hoist-to-config note. What it *can't* evaluate (a topic assembled at runtime) it reports as a gap rather than guessing (see below).
 
 **Database and migrations**: Liquibase changelogs in XML, YAML, and formatted SQL, each op tagged with its `author:changeset-id` — plus Flyway versioned SQL (tagged with the migration filename), Prisma schemas (`@@map` honored), Rails `schema.rb`/migrations, and Alembic revisions. On the code side: JPA `@Entity`/`@Table` (including the camelCase→snake_case default), Spring Data repositories via their entity generic, `@Query` in both flavors, `JdbcTemplate` with literal *or constant* SQL, Querydsl — and beyond the JVM, SQLAlchemy models/tables and any driver call with a literal SQL string. Every access tagged read or write. Two drift warnings, and they're why this layer earns its keep: **code touches a table no changelog defines**, and **table defined but never accessed**.
 
 **The HTTP seam**: endpoints from Spring `@RestController` (class-level prefixes correctly combined), Express/Fastify/Router registrations, Nest controllers (`@Controller` prefix + method decorators), Flask routes, and FastAPI decorators — matched against TypeScript `fetch`/`axios`, Python `requests`/`httpx` (f-strings normalize like template literals), and Java `RestTemplate`/`WebClient`/`@FeignClient`. Paths normalize, so `/api/orders/{id}`, `:id`, and `` `${orderId}` `` all correlate — a Python `requests.post` to an Express route is one graph edge like any other.
+
+**gRPC**: service implementations are endpoints and stub calls are callers, matched on `/Service/Rpc` in the same map as REST, so `http_map` and the no-caller warning cover both. Java servers extending `XGrpc.XImplBase` (unary and streaming signatures), Java clients from `XGrpc.new*Stub(...)` or injected stub fields, followed through `withDeadlineAfter(...)`-style option chains, and Python `XServicer` subclasses and `XStub(channel)` clients. When the workspace has the `.proto`, its rpc names decide which stub calls are real RPCs; a stub whose calls the parser can't see still records a dependency on its service.
 
 **Lombok**: entity detection parses the whole annotation block order-independently, so `@Table` above `@Entity` under a stack of `@Getter @Setter @Builder` resolves correctly. (That was a real bug, found the moment someone said "we use Lombok extensively.") The members Lombok generates at compile time don't exist in source, so they're synthesized into the graph: `getX`, `setX`, `isX`, `builder()`, `build()`, each tagged `[Lombok-generated]`.
 
@@ -365,6 +367,21 @@ That last row is the one that matters. The correlation passes used to re-read ev
 
 Also: the write path is now a single transaction (it had none, every INSERT was its own fsync), the SQLite pragmas are tuned, and the tree-sitter WASM runtime loads lazily so a docs-only commit doesn't pay for it.
 
+### Token cost
+
+What an agent reads to answer seam questions on the test suite's six-repo fixture, with Aegis versus the cheapest grep-and-read path to the same answer (each grep's output plus every file it hits, read once). Tokens are estimated at 4 characters each.
+
+| Question | With Aegis (1 call) | Without (grep and read) | Steps without |
+|---|---:|---:|---:|
+| Who produces and consumes `payments.completed`? | ~73 | ~405 (4 files) | 6 |
+| What breaks if I change `OrderPublisher`? | ~283 | ~927 (7 files) | 9 |
+| Which tables does code touch that no migration defines? | ~236 | ~10,197 (10 files) | 12 |
+| Who calls the `OrderQuery` gRPC service, and from where? | ~159 | ~406 (4 files) | 5 |
+| Which REST endpoints does nobody call? | ~199 | ~2,769 (7 files) | 9 |
+| **Total** | **~950** | **~14,704** | |
+
+About **15x fewer tokens**, in one call per question instead of five to twelve. Read it as a floor, not a promise: the "without" column is the *minimal* chain, real agents usually search and open more, and real source files are much longer than the fixture's. One caveat in the other direction: the schema question includes the fixture's synthetic scale repo (an 8 KB changelog of 70 generated tables), which Aegis covers in the same answer. Reproduce it with `python3 tests/token_bench.py`.
+
 Nothing rebuilds from scratch unless you run `--rebuild`. Every file stores a SHA-1 of its raw bytes plus size and mtime; `--full` is a *refresh* (prune, reindex changed, skip the rest) and reindexes zero files on an unchanged tree. A PDF seen once is never text-extracted again.
 
 ## Configuration
@@ -387,7 +404,7 @@ Every layer is a drop-in file in `.ariadne/extensions/`. No build step, no regis
 | A generated document | `doc-*.mjs` / `.py` | `generate({q, write, …})` |
 | An insight provider |, | `enrich --plan` → your model → `enrich --apply` |
 
-The extractor hook is the important one: rows from a custom extractor land in the **native tables**, so a house framework's messaging shows up in `message_flow`, in the diagrams, and in the orphan warnings as if it were built in. A working **Spring Cloud Stream** extractor ships as a thirty-line sample and runs in the test suite. Gateway rewrites, gRPC, and GraphQL follow the same shape. See [EXTENDING.md](EXTENDING.md).
+The extractor hook is the important one: rows from a custom extractor land in the **native tables**, so a house framework's messaging shows up in `message_flow`, in the diagrams, and in the orphan warnings as if it were built in. A working **Spring Cloud Stream** extractor ships as a thirty-line sample and runs in the test suite. Gateway rewrites and GraphQL follow the same shape. See [EXTENDING.md](EXTENDING.md).
 
 ## Two runtimes, and why
 
@@ -420,8 +437,9 @@ Stated plainly, because you'll find them anyway. This is a 0.1: the mechanisms a
 - **Static analysis only.** Anything assembled at runtime is reported as a gap rather than resolved. `assert_edge` exists to close those gaps with evidence, but nothing does it automatically.
 - **The call graph is a heuristic.** `find_callers` matches by name. Use `find_references` when you need certainty.
 - **AST covers six languages.** Everything else is regex-tier: searchable and outline-able, no call graph.
-- **Spring profiles are flattened.** All `application-*.yaml` merge into one map, so profile-specific names can mis-correlate.
-- **Gateway rewrites, GraphQL, and gRPC aren't modeled.** All three are good `.extract` extension candidates.
+- **Spring profiles are resolved as the default profile.** A topic that differs by profile is reported as a gap, not modeled per profile; `assert_edge` closes it.
+- **gRPC covers Java and Python.** Kotlin coroutine stubs and Node gRPC aren't extracted yet, and the proto package is dropped from the path, so two packages defining the same service name correlate together.
+- **Gateway rewrites and GraphQL aren't modeled.** Both are good `.extract` extension candidates.
 - **Test detection is path- and name-based.** Convention-defying test code needs a `testPathPatterns` entry. The SCIP `SymbolRole.Test` bit isn't ingested yet (the compiler-grade upgrade path), and there is deliberately no `tests_for` tool, `context_pack`, `message_flow`, `db_map`, and `http_map` already answer it.
 - **Measured to 2,000 files, not 200,000.** Cold index 3.7 s, incremental 360 ms at that size. The correlation pass holds in-scope file text in memory; that's the first place to look if a much larger codebase drags.
 - **Windows is CI-verified, not battle-tested.** The matrix runs `windows-latest` on every push, but nobody has used it in anger there.
