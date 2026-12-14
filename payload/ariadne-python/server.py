@@ -31,7 +31,8 @@ from mcp.types import ToolAnnotations
 from pydantic import AnyUrl
 
 REPO_ROOT = Path(
-    subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+    subprocess.run(["git", "rev-parse", "--show-toplevel"], stdin=subprocess.DEVNULL,
+                   capture_output=True, text=True).stdout.strip()
     or "."
 ).resolve()
 DB_PATH = Path(os.environ.get("ARIADNE_HOME", REPO_ROOT)) / ".ariadne" / "index.db"
@@ -48,7 +49,11 @@ def _porcelain_entries(cwd):
     consumed alongside). Mirrors the indexer, so "dirty" always means the same
     thing on both sides of the stamp."""
     try:
-        r = subprocess.run(["git", "status", "--porcelain", "-z"],
+        # stdin=DEVNULL on every child the server starts while serving: by default the
+        # child inherits stdin, which is the MCP pipe, and on Windows CreateProcess blocks
+        # duplicating that handle while the reader thread sits in ReadFile on it, a
+        # deadlock that hung every tool call that shells out (Linux has no such lock).
+        r = subprocess.run(["git", "status", "--porcelain", "-z"], stdin=subprocess.DEVNULL,
                            capture_output=True, text=True, cwd=cwd, timeout=15)
     except (OSError, subprocess.SubprocessError):
         return []
@@ -94,7 +99,7 @@ def _root_status(cwd, live=False):
     if not live and c and now - c["ts"] < _STATUS_TTL:
         return c
     try:
-        head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True,
+        head = subprocess.run(["git", "rev-parse", "HEAD"], stdin=subprocess.DEVNULL, capture_output=True,
                               text=True, cwd=cwd, timeout=15).stdout.strip() or None
     except (OSError, subprocess.SubprocessError):
         head = None
@@ -458,7 +463,7 @@ def _status_data(live=False):
         fresh = (matched == checked) if checked == len(sha_rows) else None
         head_sha = roots[0]["head_sha"] if len(sha_rows) == 1 else None
     else:  # legacy index without per-root stamps
-        head_sha = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True,
+        head_sha = subprocess.run(["git", "rev-parse", "HEAD"], stdin=subprocess.DEVNULL, capture_output=True,
                                   text=True, cwd=REPO_ROOT).stdout.strip() or None
         fresh = indexed == head_sha
     out = {"files": f, "symbols": s, "edges": e,
@@ -1893,7 +1898,7 @@ async def reindex(mode: str = "incremental") -> str:
     def _run():
         try:
             r = subprocess.run([sys.executable, str(REPO_ROOT / ".ariadne" / "indexer.py"), flag],
-                               capture_output=True, text=True, cwd=REPO_ROOT, timeout=600)
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, cwd=REPO_ROOT, timeout=600)
             return (r.stdout + r.stderr).strip() or "done"
         except subprocess.TimeoutExpired:
             return "reindex timed out after 600s; run it manually"
@@ -2219,7 +2224,7 @@ async def resource_graph() -> str:
 
     def _run():
         r = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "graph_export.py")],
-                           capture_output=True, text=True, cwd=REPO_ROOT, timeout=120)
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, cwd=REPO_ROOT, timeout=120)
         if r.returncode != 0:
             raise RuntimeError((r.stderr or r.stdout).strip()[-300:] or "graph export failed")
         return r.stdout.strip().splitlines()[-1]

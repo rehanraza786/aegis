@@ -513,6 +513,19 @@ def egress_gate():
           "StdioServerTransport" in nsv and not re.search(r"SSEServerTransport|StreamableHTTPServerTransport", nsv))
     check("python server is stdio-only (no HTTP/SSE transport constructed)",
           "stdio" in psv and not re.search(r"sse_app|streamable_http|uvicorn", psv))
+    # Every child the python server starts must get its own stdin: an inherited stdin is
+    # the MCP pipe, and on Windows starting the child then deadlocks against the thread
+    # reading it (the windows/python CI job hung for hours). Linux can't show this, so pin it.
+    runs = []
+    for m in re.finditer(r"subprocess\.(?:run|Popen|check_output|call)\(", psv):
+        depth, i = 1, m.end()
+        while depth and i < len(psv):  # read the whole call, nested parens included
+            depth += {"(": 1, ")": -1}.get(psv[i], 0)
+            i += 1
+        runs.append(psv[m.end():i])
+    check("python server gives every child process stdin=DEVNULL (Windows pipe deadlock)",
+          runs and all("stdin=subprocess.DEVNULL" in r for r in runs),
+          f"{sum('stdin=subprocess.DEVNULL' not in r for r in runs)} of {len(runs)} calls missing it")
     # Webview CSP: nothing loads, nothing phones home, scripts are nonce-gated.
     gv = (TOOLKIT / "extension/graph-view.html").read_text(encoding="utf-8", errors="replace")
     check("webview CSP pins default-src 'none' with nonce'd scripts",
